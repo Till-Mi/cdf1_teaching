@@ -571,3 +571,447 @@ def grow_tangent_spheres(
     tip_points = [pt for (pt, d, r) in tips]
 
     return spheres, lines, tip_points
+
+
+# ======================================================================
+# Hyperbolic crochet surface
+# ======================================================================
+
+
+def create_crochet_hyperbolic_surface(
+    base_chain_stitch_count=4,
+    first_round_stitch_count=12,
+    rounds=4,
+    w=1.0,
+    h=2.0,
+    waves=3,
+    spread=0.6,
+):
+    """Erzeuge eine gehäkelte Blütenform aus Ringen, Stäbchen und einem Mesh.
+
+    Regel 1: Jede Masche erzeugt in Runde ``r`` genau ``r`` neue Maschen.
+    Regel 2: Radiales Wachstum ist auf ``h * spread`` begrenzt; Überschuss wird
+    als Sinuswelle mit höchstens ``MAX_WAVE * h`` ausgeglichen.
+    Regel 3: Die projizierte Stäbchenlänge folgt ``0.75 + 0.25 * cos(waves * angle)``.
+    Regel 4: Ab 65 % des Außenradius fällt die Höhe radial um höchstens
+    ``0.75 * h``; die Mitte bleibt am tiefsten Punkt.
+
+    Params:
+        base_chain_stitch_count (int): Stitches in the starting chain ring.
+        first_round_stitch_count (int): Stitches worked into the starting ring.
+        rounds (int): Number of hyperbolic rounds. Default 4.
+        w (float): Width of one stitch. Default 1.0.
+        h (float): Height scale of the shell. Default 2.0.
+        waves (int): Number of sinusoidal lobes. Default 3.
+        spread (float): Radial expansion scale from 0 to 1.5.
+            Default 0.6.
+
+    Returns:
+        tuple: (counts, points, rings, edges, mesh), with stitch counts, points,
+            polyline rings, straight connector curves, and the surface mesh.
+    """
+    MAX_WAVE = 0.3
+    MAX_WAVE_COUNT_DIVISOR = 4
+    BISECTION_ITERATIONS = 40
+    MIN_PROJECTED_LENGTH = 1e-12
+    PETAL_BASE_LENGTH = 0.75
+    PETAL_LENGTH_VARIATION = 0.25
+    TURNING_RADIUS_FRACTION = 0.65
+    MAX_DROP_IN_H = 0.75
+
+    if base_chain_stitch_count < 3:
+        raise ValueError("base_chain_stitch_count must be at least 3.")
+    if first_round_stitch_count < 3:
+        raise ValueError("first_round_stitch_count must be at least 3.")
+    if rounds < 0:
+        raise ValueError("rounds must be non-negative.")
+    if waves < 1:
+        raise ValueError("waves must be at least 1.")
+    if not math.isfinite(w) or w <= 0:
+        raise ValueError("w must be a finite number greater than 0.")
+    if not math.isfinite(h) or h <= 0:
+        raise ValueError("h must be a finite number greater than 0.")
+    if not math.isfinite(spread) or not 0 <= spread <= 1.5:
+        raise ValueError(
+            "spread must be a finite number from 0 to 1.5."
+        )
+
+    def ring_points(count, radius, z, amplitude, wave_count):
+        points = []
+        for i in range(count):
+            angle = 2 * math.pi * i / count
+            points.append(
+                rg.Point3d(
+                    radius * math.cos(angle),
+                    radius * math.sin(angle),
+                    z + amplitude * math.sin(wave_count * angle),
+                )
+            )
+        return points
+
+    def ring_length(points):
+        return sum(
+            points[i].DistanceTo(points[(i + 1) % len(points)])
+            for i in range(len(points))
+        )
+
+    def solve_amplitude(count, radius, z, wave_count, target):
+        low, high = 0.0, target
+        for _ in range(BISECTION_ITERATIONS):
+            middle = (low + high) / 2.0
+            if ring_length(
+                ring_points(count, radius, z, middle, wave_count)
+            ) < target:
+                low = middle
+            else:
+                high = middle
+        return (low + high) / 2.0
+
+    # Regel 1: Jede Masche erzeugt in Runde r genau r neue Maschen.
+    layers = [[None] * base_chain_stitch_count]
+    first_round = [
+        i * base_chain_stitch_count // first_round_stitch_count
+        for i in range(first_round_stitch_count)
+    ]
+    layers.append(first_round)
+
+    current_stitch_count = first_round_stitch_count
+    for round_number in range(1, rounds + 1):
+        new_round = []
+        for stitch in range(current_stitch_count):
+            new_round.extend([stitch] * round_number)
+        layers.append(new_round)
+        current_stitch_count *= round_number
+
+    counts = [len(layer) for layer in layers]
+    previous_radius = counts[0] * w / (2 * math.pi)
+    rows = [ring_points(counts[0], previous_radius, 0.0, 0.0, 1)]
+
+    # Regel 2: Radialwachstum begrenzen und überschüssige Ringlänge wellen.
+    for layer, count in enumerate(counts[1:], start=1):
+        target = count * w
+        flat_radius = target / (2 * math.pi)
+        radial_change = flat_radius - previous_radius
+        wave_count = min(
+            count // MAX_WAVE_COUNT_DIVISOR, waves * layer
+        )
+
+        if radial_change <= h * spread:
+            radius = flat_radius
+            amplitude = 0.0
+        else:
+            radius = previous_radius + h * spread
+            excess_amplitude = solve_amplitude(
+                count, radius, 0.0, wave_count, target
+            )
+            amplitude = min(excess_amplitude, MAX_WAVE * h)
+        rows.append(ring_points(count, radius, 0.0, amplitude, wave_count))
+        previous_radius = radius
+
+    # Regel 3: Die Blattlänge folgt einem Cosinus.
+    for layer in range(1, len(rows)):
+        lower, upper = rows[layer - 1], rows[layer]
+        upper_count = len(upper)
+        for index, parent in enumerate(layers[layer]):
+            start, end = lower[parent], upper[index]
+            clockwise_index = (upper_count - index) % upper_count
+            angle = 2 * math.pi * clockwise_index / upper_count
+            target_length = (
+                PETAL_BASE_LENGTH
+                + PETAL_LENGTH_VARIATION * math.cos(waves * angle)
+            )
+            dx = end.X - start.X
+            dy = end.Y - start.Y
+            projected_length = math.sqrt(dx * dx + dy * dy)
+            if projected_length <= MIN_PROJECTED_LENGTH:
+                raise ValueError(
+                    "Cannot set connector length for coincident stitches."
+                )
+            scale = target_length / projected_length
+            end = rg.Point3d(
+                start.X + (end.X - start.X) * scale,
+                start.Y + (end.Y - start.Y) * scale,
+                end.Z,
+            )
+            upper[index] = end
+
+    # Regel 4: Radialer Abstand steuert den begrenzten Abfall.
+    max_radius = max(
+        math.sqrt(point.X * point.X + point.Y * point.Y)
+        for row in rows
+        for point in row
+    )
+    turning_radius = max_radius * TURNING_RADIUS_FRACTION
+    fall_span = max_radius - turning_radius
+    for row in rows[1:]:
+        for point in row:
+            radial_distance = math.sqrt(point.X * point.X + point.Y * point.Y)
+            radial_rise = min(radial_distance / turning_radius, 1.0)
+            radial_fall = (
+                max(0.0, radial_distance - turning_radius)
+                / fall_span
+                * MAX_DROP_IN_H
+            )
+            point.Z += h * (MAX_WAVE + radial_rise - radial_fall)
+
+    points = []
+    rings = []
+    edges = []
+    mesh = rg.Mesh()
+    offsets = []
+    for row in rows:
+        offsets.append(len(points))
+        points.extend(row)
+        for point in row:
+            mesh.Vertices.Add(point)
+        rings.append(rg.PolylineCurve(row + [row[0]]))
+
+    for layer in range(1, len(rows)):
+        lower, upper = rows[layer - 1], rows[layer]
+        parents = layers[layer]
+        lower_offset, upper_offset = offsets[layer - 1], offsets[layer]
+        upper_count = len(upper)
+        for index in range(upper_count):
+            parent = parents[index]
+            edges.append(rg.LineCurve(lower[parent], upper[index]))
+
+            next_index = (index + 1) % upper_count
+            next_parent = parents[next_index]
+            if parent == next_parent:
+                mesh.Faces.AddFace(
+                    lower_offset + parent,
+                    upper_offset + next_index,
+                    upper_offset + index,
+                )
+            else:
+                mesh.Faces.AddFace(
+                    lower_offset + parent,
+                    lower_offset + next_parent,
+                    upper_offset + next_index,
+                    upper_offset + index,
+                )
+
+    mesh.Normals.ComputeNormals()
+    return counts, points, rings, edges, mesh
+
+
+# ======================================================================
+# Algorithmic floor pattern
+# ======================================================================
+
+
+def rotated_square_floor(
+    n,
+    size,
+    step,
+    mode,
+    reference_point=None,
+    circle_diameter=None,
+):
+    """Create a square grid of tiles with position-driven rotated squares.
+
+    The square corners lie on the four edges of each tile. Its orientation
+    repeats every 90 degrees, so 0 and 90 degrees both fill the tile.
+
+    Params:
+        n (int): Number of tiles on each side of the grid. At least 1.
+        size (float): Edge length of each tile. Greater than 0.
+        step (float): Angle increment in degrees.
+        mode (int): Angle rule: 1 diagonal waves, 2 distance rings from the
+            grid center, or 3 distance rings from ``reference_point``.
+        reference_point (Rhino.Geometry.Point3d): Attractor for mode 3.
+            Defaults to the world origin when None.
+        circle_diameter (float): Requested circle diameter in model units.
+            Defaults to the largest diameter that fits each qualifying square.
+            Larger values are clamped to the square's side length.
+
+    Returns:
+        tuple: (tiles, squares, angles, tile_edges, circle_rings), containing
+            free-area Breps, inset-square Breps, rotation angles, tile outlines,
+            and annular Breps for squares covering at least 80% of a tile.
+    """
+    def integer_input(name, value, minimum, maximum=None):
+        try:
+            integer = int(value)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("{} must be an integer.".format(name)) from error
+        if (
+            isinstance(value, bool)
+            or integer != value
+            or integer < minimum
+            or (maximum is not None and integer > maximum)
+        ):
+            if maximum is None:
+                requirement = "at least {}".format(minimum)
+            else:
+                requirement = "between {} and {}".format(minimum, maximum)
+            raise ValueError("{} must be an integer {}.".format(name, requirement))
+        return integer
+
+    n = integer_input("n", n, 1)
+    mode = integer_input("mode", mode, 1, 3)
+
+    try:
+        size = float(size)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("size must be a finite number greater than 0.") from error
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError("size must be a finite number greater than 0.")
+
+    if circle_diameter is not None:
+        try:
+            circle_diameter = float(circle_diameter)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                "circle_diameter must be a finite number greater than or equal to 0."
+            ) from error
+        if not math.isfinite(circle_diameter) or circle_diameter < 0:
+            raise ValueError(
+                "circle_diameter must be a finite number greater than or equal to 0."
+            )
+
+    try:
+        step = float(step)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("step must be a finite number.") from error
+    if not math.isfinite(step):
+        raise ValueError("step must be a finite number.")
+
+    if reference_point is None:
+        reference_point = rg.Point3d(0, 0, 0)
+    if not isinstance(reference_point, rg.Point3d):
+        raise ValueError(
+            "reference_point must be a Rhino.Geometry.Point3d or None."
+        )
+    if not all(
+        math.isfinite(coordinate)
+        for coordinate in (
+            reference_point.X,
+            reference_point.Y,
+            reference_point.Z,
+        )
+    ):
+        raise ValueError("reference_point coordinates must be finite numbers.")
+
+    CIRCLE_AREA_THRESHOLD = 0.8
+    AREA_COMPARISON_TOLERANCE = 1e-12
+    RING_THICKNESS_RATIO = 0.05
+
+    tiles = []
+    squares = []
+    angles = []
+    tile_edges = []
+    circle_rings = []
+    grid_center = rg.Point3d(n * size / 2.0, n * size / 2.0, 0.0)
+
+    for i in range(n):
+        for j in range(n):
+            x = i * size
+            y = j * size
+            tile_center = rg.Point3d(x + size / 2.0, y + size / 2.0, 0.0)
+
+            if mode == 1:
+                angle = (i + j) * step
+            elif mode == 2:
+                angle = tile_center.DistanceTo(grid_center) / size * step
+            else:
+                angle = tile_center.DistanceTo(reference_point) / size * step
+
+            angle %= 90.0
+            tangent = math.tan(math.radians(angle))
+            inset = size * tangent / (1.0 + tangent)
+            square_corners = [
+                rg.Point3d(x + inset, y, 0.0),
+                rg.Point3d(x + size, y + inset, 0.0),
+                rg.Point3d(x + size - inset, y + size, 0.0),
+                rg.Point3d(x, y + size - inset, 0.0),
+            ]
+            square_area = (size - inset) ** 2 + inset ** 2
+            coverage_ratio = square_area / (size * size)
+            if (
+                coverage_ratio + AREA_COMPARISON_TOLERANCE
+                >= CIRCLE_AREA_THRESHOLD
+            ):
+                max_circle_diameter = math.sqrt(square_area)
+                actual_diameter = (
+                    max_circle_diameter
+                    if circle_diameter is None
+                    else min(circle_diameter, max_circle_diameter)
+                )
+                if actual_diameter > 0:
+                    square_width = math.sqrt(square_area)
+                    ring_thickness = RING_THICKNESS_RATIO * square_width
+                    outer_radius = actual_diameter / 2.0
+                    inner_radius = outer_radius - ring_thickness
+                    if inner_radius <= 0:
+                        raise ValueError(
+                            "circle_diameter must exceed twice the ring "
+                            "thickness (5% of the square's side length)."
+                        )
+                    outer_curve = rg.Circle(
+                        tile_center, outer_radius
+                    ).ToNurbsCurve()
+                    inner_curve = rg.Circle(
+                        tile_center, inner_radius
+                    ).ToNurbsCurve()
+                    if outer_curve is None or inner_curve is None:
+                        raise RuntimeError(
+                            "Could not create circle boundaries at tile "
+                            "({}, {}).".format(i, j)
+                        )
+                    ring_breps = rg.Brep.CreatePlanarBreps(
+                        [outer_curve, inner_curve]
+                    )
+                    if not ring_breps:
+                        raise ValueError(
+                            "Could not create a planar circle ring at tile "
+                            "({}, {}).".format(i, j)
+                        )
+                    circle_rings.append(ring_breps[0])
+            tile_corners = [
+                rg.Point3d(x, y, 0.0),
+                rg.Point3d(x + size, y, 0.0),
+                rg.Point3d(x + size, y + size, 0.0),
+                rg.Point3d(x, y + size, 0.0),
+            ]
+            tile_edges.append(
+                rg.PolylineCurve(tile_corners + [tile_corners[0]])
+            )
+            tile_corner_areas = [
+                (tile_corners[1], square_corners[1], square_corners[0]),
+                (tile_corners[2], square_corners[2], square_corners[1]),
+                (tile_corners[3], square_corners[3], square_corners[2]),
+                (tile_corners[0], square_corners[0], square_corners[3]),
+            ]
+            for corner_index, triangle in enumerate(tile_corner_areas):
+                a, b, c = triangle
+                area = abs(
+                    (b.X - a.X) * (c.Y - a.Y)
+                    - (b.Y - a.Y) * (c.X - a.X)
+                ) / 2.0
+                if area <= size * size * 1e-12:
+                    continue
+                tile_curve = rg.PolylineCurve(
+                    list(triangle) + [triangle[0]]
+                )
+                tile_breps = rg.Brep.CreatePlanarBreps(tile_curve)
+                if not tile_breps:
+                    raise ValueError(
+                        "Could not create a planar free-area Brep at tile "
+                        "({}, {}), corner {}.".format(i, j, corner_index)
+                    )
+                tiles.append(tile_breps[0])
+
+            square_curve = rg.PolylineCurve(
+                square_corners + [square_corners[0]]
+            )
+            planar_breps = rg.Brep.CreatePlanarBreps(square_curve)
+            if not planar_breps:
+                raise ValueError(
+                    "Could not create a planar square Brep at tile ({}, {})."
+                    .format(i, j)
+                )
+            squares.append(planar_breps[0])
+            angles.append(angle)
+
+    return tiles, squares, angles, tile_edges, circle_rings
